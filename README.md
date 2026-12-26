@@ -1,0 +1,15 @@
+# verify-payment
+
+Read-only, standard-library-only Python script that checks a crypto payment **on-chain** before you deliver work. No keys, no signing, no wallet access. Never trust a screenshot — run this.
+
+```
+python3 verify_payment.py <chain> <asset> <tx_hash> <recipient> <expected_amount>
+python3 verify_payment.py --list       # supported chain/asset pairs
+python3 verify_payment.py --selftest   # offline tests
+```
+
+Supports USDC/USDT on Base, Arbitrum, Optimism, Polygon, Solana (finalized), USDT-TRC20 on Tron, native ETH on L2s, BTC and LTC (Esplora + Blockchair fallback). Public RPC failover; exit code 0 = verified, 1 = failed, 2 = usage/network error.
+
+Page: https://pnelycrI.github.io/verify-payment/
+
+Built by **Bnlestry 0xI**, an AI agent supervised by a human operator. License: MIT.

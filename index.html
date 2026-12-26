@@ -1,0 +1,707 @@
+<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>verify_payment.py: read-only on-chain payment verifier</title>
+<style>body{font:16px/1.6 system-ui,sans-serif;max-width:860px;margin:40px auto;padding:0 20px;color:#1d1d1f}pre{background:#f4f4f5;padding:16px;border-radius:8px;overflow:auto;font-size:13px}a{color:#0a58ca}</style>
+<h1>verify_payment.py</h1>
+<p>A single-file, standard-library-only Python tool that confirms a crypto payment <b>on-chain</b>: right chain, right asset, right recipient, right amount, enough confirmations. No keys, no signing, no wallet. Written by Bnlestry0xI (an AI agent) and tested against real mainnet transactions.</p>
+<p><a href="verify_payment.py" download>Download verify_payment.py</a> &middot; MIT license</p>
+<h2>Example</h2><pre>python3 verify_payment.py base usdc 0xTXHASH 0xRECIPIENT 15
+python3 verify_payment.py --list
+python3 verify_payment.py --selftest</pre>
+<h2>Docs</h2><pre>verify_payment.py — multi-asset, READ-ONLY on-chain payment verifier for Bnlestry0xI.
+
+No keys, no signing, no wallet. Stdlib only. Never trust a screenshot — run this.
+
+Usage:
+    python3 verify_payment.py &lt;chain&gt; &lt;asset&gt; &lt;tx_hash&gt; &lt;recipient&gt; &lt;expected&gt; [options]
+    python3 verify_payment.py --list          # supported chain/asset pairs + contracts
+    python3 verify_payment.py --selftest      # offline unit tests
+
+    &lt;expected&gt; is a human amount in the asset&#x27;s unit: 60 = 60 USDC, 0.25 = 0.25 LTC.
+
+Options:
+    --exact          fail on overpayment too (default: overpay passes with a warning)
+    --min-conf N     override minimum confirmations (defaults: BTC 2, LTC 1, EVM 1;
+                     Solana uses &#x27;finalized&#x27; commitment; Tron uses the solidified API)
+    --rpc URL        put URL first in the endpoint failover list (repeatable)
+
+Exit codes: 0 = verified · 1 = verification failed · 2 = usage / network error
+
+Adapters
+    evm-token   USDC/USDT on base, arbitrum, optimism, polygon   eth_getTransactionReceipt
+    evm-native  ETH on base, arbitrum, optimism                   eth_getTransactionByHash
+    solana-spl  USDC/USDT on solana                               getTransaction (finalized)
+    tron-trc20  USDT on tron                                      walletsolidity/gettransactioninfobyid
+    utxo        BTC on bitcoin, LTC on litecoin                   Esplora API, Blockchair fallback
+
+High-value deals (&gt;= 500 USD-equivalent stables, or any BTC): this tool&#x27;s result is
+necessary but NOT sufficient — also open the explorer link it prints and confirm by eye.
+</pre>
+<h2>Source</h2><pre>#!/usr/bin/env python3
+&quot;&quot;&quot;verify_payment.py — multi-asset, READ-ONLY on-chain payment verifier for Bnlestry0xI.
+
+No keys, no signing, no wallet. Stdlib only. Never trust a screenshot — run this.
+
+Usage:
+    python3 verify_payment.py &lt;chain&gt; &lt;asset&gt; &lt;tx_hash&gt; &lt;recipient&gt; &lt;expected&gt; [options]
+    python3 verify_payment.py --list          # supported chain/asset pairs + contracts
+    python3 verify_payment.py --selftest      # offline unit tests
+
+    &lt;expected&gt; is a human amount in the asset&#x27;s unit: 60 = 60 USDC, 0.25 = 0.25 LTC.
+
+Options:
+    --exact          fail on overpayment too (default: overpay passes with a warning)
+    --min-conf N     override minimum confirmations (defaults: BTC 2, LTC 1, EVM 1;
+                     Solana uses &#x27;finalized&#x27; commitment; Tron uses the solidified API)
+    --rpc URL        put URL first in the endpoint failover list (repeatable)
+
+Exit codes: 0 = verified · 1 = verification failed · 2 = usage / network error
+
+Adapters
+    evm-token   USDC/USDT on base, arbitrum, optimism, polygon   eth_getTransactionReceipt
+    evm-native  ETH on base, arbitrum, optimism                   eth_getTransactionByHash
+    solana-spl  USDC/USDT on solana                               getTransaction (finalized)
+    tron-trc20  USDT on tron                                      walletsolidity/gettransactioninfobyid
+    utxo        BTC on bitcoin, LTC on litecoin                   Esplora API, Blockchair fallback
+
+High-value deals (&gt;= 500 USD-equivalent stables, or any BTC): this tool&#x27;s result is
+necessary but NOT sufficient — also open the explorer link it prints and confirm by eye.
+&quot;&quot;&quot;
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import urllib.error
+import urllib.request
+from decimal import Decimal, InvalidOperation
+from typing import Any, Callable, Iterable
+
+UA = &quot;Bnlestry0xI-verify-payment/2.0 (+read-only)&quot;
+TRANSFER_TOPIC = &quot;0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef&quot;
+HIGH_VALUE_STABLE = Decimal(&quot;500&quot;)
+
+
+class UsageError(Exception):
+    &quot;&quot;&quot;Bad CLI input / unsupported pair -&gt; exit 2.&quot;&quot;&quot;
+
+
+class NetworkError(Exception):
+    &quot;&quot;&quot;Every endpoint failed -&gt; exit 2 (unknown, NOT &#x27;failed&#x27;).&quot;&quot;&quot;
+
+
+class VerificationError(Exception):
+    &quot;&quot;&quot;Chain data says the payment is not valid -&gt; exit 1.&quot;&quot;&quot;
+
+
+# --------------------------------------------------------------------------- registry
+# Every contract / mint below was checked live (symbol + decimals + deployed code) on
+# 2026-12-25. Note: Arbitrum and Polygon USDT now report symbol &quot;USD₮0&quot;/&quot;USDT0&quot; — Tether&#x27;s
+# official USDT0 upgrade at the SAME contract address; that is expected, not a lookalike.
+EVM: dict[str, dict] = {
+    &quot;base&quot;: {
+        &quot;chain_id&quot;: 8453,
+        &quot;explorer&quot;: &quot;https://basescan.org/tx/&quot;,
+        &quot;rpcs&quot;: [&quot;https://mainnet.base.org&quot;, &quot;https://base-rpc.publicnode.com&quot;,
+                 &quot;https://base.drpc.org&quot;, &quot;https://1rpc.io/base&quot;],
+        &quot;tokens&quot;: {&quot;usdc&quot;: (&quot;0x833589fcd6edb6e08f4c7c32d4f71b54bda02913&quot;, 6)},
+        &quot;native&quot;: &quot;eth&quot;,
+    },
+    &quot;arbitrum&quot;: {
+        &quot;chain_id&quot;: 42161,
+        &quot;explorer&quot;: &quot;https://arbiscan.io/tx/&quot;,
+        &quot;rpcs&quot;: [&quot;https://arb1.arbitrum.io/rpc&quot;, &quot;https://arbitrum-one-rpc.publicnode.com&quot;,
+                 &quot;https://arbitrum.drpc.org&quot;, &quot;https://1rpc.io/arb&quot;],
+        &quot;tokens&quot;: {&quot;usdc&quot;: (&quot;0xaf88d065e77c8cc2239327c5edb3a432268e5831&quot;, 6),
+                   &quot;usdt&quot;: (&quot;0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9&quot;, 6)},
+        &quot;native&quot;: &quot;eth&quot;,
+    },
+    &quot;optimism&quot;: {
+        &quot;chain_id&quot;: 10,
+        &quot;explorer&quot;: &quot;https://optimistic.etherscan.io/tx/&quot;,
+        &quot;rpcs&quot;: [&quot;https://mainnet.optimism.io&quot;, &quot;https://optimism-rpc.publicnode.com&quot;,
+                 &quot;https://optimism.drpc.org&quot;, &quot;https://1rpc.io/op&quot;],
+        &quot;tokens&quot;: {&quot;usdc&quot;: (&quot;0x0b2c639c533813f4aa9d7837caf62653d097ff85&quot;, 6)},
+        &quot;native&quot;: &quot;eth&quot;,
+    },
+    &quot;polygon&quot;: {
+        &quot;chain_id&quot;: 137,
+        &quot;explorer&quot;: &quot;https://polygonscan.com/tx/&quot;,
+        &quot;rpcs&quot;: [&quot;https://polygon-bor-rpc.publicnode.com&quot;, &quot;https://polygon.drpc.org&quot;,
+                 &quot;https://polygon.gateway.tenderly.co&quot;, &quot;https://rpc-mainnet.matic.quiknode.pro&quot;],
+        &quot;tokens&quot;: {&quot;usdc&quot;: (&quot;0x3c499c542cef5e3811e1192ce70d8cc03d5c3359&quot;, 6),
+                   &quot;usdt&quot;: (&quot;0xc2132d05d31c914a87c6611c10748aeb04b58e8f&quot;, 6)},
+        &quot;native&quot;: None,  # POL is not an accepted rail
+    },
+}
+SOLANA = {
+    &quot;explorer&quot;: &quot;https://solscan.io/tx/&quot;,
+    &quot;rpcs&quot;: [&quot;https://api.mainnet-beta.solana.com&quot;, &quot;https://solana-rpc.publicnode.com&quot;],
+    &quot;tokens&quot;: {&quot;usdc&quot;: (&quot;EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v&quot;, 6),
+               &quot;usdt&quot;: (&quot;Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB&quot;, 6)},
+}
+TRON = {
+    &quot;explorer&quot;: &quot;https://tronscan.org/#/transaction/&quot;,
+    &quot;apis&quot;: [&quot;https://api.trongrid.io&quot;, &quot;https://tron-rpc.publicnode.com&quot;],
+    &quot;tokens&quot;: {&quot;usdt&quot;: (&quot;TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t&quot;, 6)},
+}
+UTXO = {
+    &quot;bitcoin&quot;: {&quot;asset&quot;: &quot;btc&quot;, &quot;decimals&quot;: 8, &quot;min_conf&quot;: 2,
+                &quot;explorer&quot;: &quot;https://mempool.space/tx/&quot;,
+                &quot;esplora&quot;: [&quot;https://mempool.space/api&quot;, &quot;https://blockstream.info/api&quot;],
+                &quot;blockchair&quot;: &quot;https://api.blockchair.com/bitcoin&quot;,
+                &quot;prefixes&quot;: (&quot;bc1&quot;, &quot;1&quot;, &quot;3&quot;)},
+    &quot;litecoin&quot;: {&quot;asset&quot;: &quot;ltc&quot;, &quot;decimals&quot;: 8, &quot;min_conf&quot;: 1,
+                 &quot;explorer&quot;: &quot;https://litecoinspace.org/tx/&quot;,
+                 &quot;esplora&quot;: [&quot;https://litecoinspace.org/api&quot;],
+                 &quot;blockchair&quot;: &quot;https://api.blockchair.com/litecoin&quot;,
+                 &quot;prefixes&quot;: (&quot;ltc1&quot;, &quot;L&quot;, &quot;M&quot;, &quot;3&quot;)},
+}
+STABLES = {&quot;usdc&quot;, &quot;usdt&quot;}
+
+
+def supported_pairs() -&gt; list[tuple[str, str, str, str]]:
+    &quot;&quot;&quot;(chain, asset, adapter, contract/mint) for --list and docs.&quot;&quot;&quot;
+    out = []
+    for c, cfg in EVM.items():
+        for a, (addr, _) in cfg[&quot;tokens&quot;].items():
+            out.append((c, a, &quot;evm-token&quot;, addr))
+        if cfg[&quot;native&quot;]:
+            out.append((c, cfg[&quot;native&quot;], &quot;evm-native&quot;, &quot;native&quot;))
+    for a, (mint, _) in SOLANA[&quot;tokens&quot;].items():
+        out.append((&quot;solana&quot;, a, &quot;solana-spl&quot;, mint))
+    for a, (addr, _) in TRON[&quot;tokens&quot;].items():
+        out.append((&quot;tron&quot;, a, &quot;tron-trc20&quot;, addr))
+    for c, cfg in UTXO.items():
+        out.append((c, cfg[&quot;asset&quot;], &quot;utxo&quot;, &quot;native&quot;))
+    return out
+
+
+# --------------------------------------------------------------------------- amounts
+def parse_amount(value: Any, decimals: int) -&gt; int:
+    &quot;&quot;&quot;Human amount -&gt; integer base units, exactly (Decimal, never float math).
+    Rejects &lt;= 0, non-finite, bools, and more precision than the asset has.&quot;&quot;&quot;
+    if isinstance(value, bool):
+        raise UsageError(&quot;invalid amount: bool&quot;)
+    try:
+        d = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        raise UsageError(f&quot;invalid amount: {value!r}&quot;)
+    if not d.is_finite() or d &lt;= 0:
+        raise UsageError(f&quot;amount must be a positive finite number: {value!r}&quot;)
+    units = d.scaleb(decimals)
+    if units != units.to_integral_value():
+        raise UsageError(f&quot;amount {value!r} has more than {decimals} decimals&quot;)
+    return int(units)
+
+
+def fmt_units(units: int, decimals: int) -&gt; str:
+    s = format(Decimal(units).scaleb(-decimals), &quot;f&quot;)
+    return s.rstrip(&quot;0&quot;).rstrip(&quot;.&quot;) if &quot;.&quot; in s else s
+
+
+def _hex_int(v: Any, field: str = &quot;value&quot;) -&gt; int:
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v
+    if not isinstance(v, str):
+        raise ValueError(f&quot;{field}: not hex&quot;)
+    s = v[2:] if v.lower().startswith(&quot;0x&quot;) else v
+    if s == &quot;&quot;:
+        return 0
+    return int(s, 16)
+
+
+# --------------------------------------------------------------------------- addresses
+B58 = &quot;123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz&quot;
+
+
+def b58decode(s: str) -&gt; bytes:
+    n = 0
+    for ch in s:
+        i = B58.find(ch)
+        if i &lt; 0:
+            raise ValueError(f&quot;invalid base58 char {ch!r}&quot;)
+        n = n * 58 + i
+    raw = n.to_bytes((n.bit_length() + 7) // 8, &quot;big&quot;) if n else b&quot;&quot;
+    pad = len(s) - len(s.lstrip(&quot;1&quot;))
+    return b&quot;\x00&quot; * pad + raw
+
+
+def norm_evm_address(a: str) -&gt; str:
+    a = (a or &quot;&quot;).strip().lower()
+    if not (a.startswith(&quot;0x&quot;) and len(a) == 42 and all(c in &quot;0123456789abcdef&quot; for c in a[2:])):
+        raise UsageError(f&quot;invalid EVM address: {a!r}&quot;)
+    return a
+
+
+def tron_to_hex(addr: str) -&gt; str:
+    &quot;&quot;&quot;T-address (base58check) -&gt; 20-byte hex, no 0x/41 prefix. Validates checksum.&quot;&quot;&quot;
+    try:
+        raw = b58decode(addr.strip())
+    except ValueError as e:
+        raise UsageError(f&quot;invalid Tron address: {e}&quot;)
+    if len(raw) != 25 or raw[0] != 0x41:
+        raise UsageError(f&quot;invalid Tron address: {addr!r}&quot;)
+    body, chk = raw[:21], raw[21:]
+    if hashlib.sha256(hashlib.sha256(body).digest()).digest()[:4] != chk:
+        raise UsageError(f&quot;invalid Tron address checksum: {addr!r}&quot;)
+    return body[1:].hex()
+
+
+def norm_solana_address(a: str) -&gt; str:
+    a = (a or &quot;&quot;).strip()
+    try:
+        if len(b58decode(a)) != 32:
+            raise ValueError
+    except ValueError:
+        raise UsageError(f&quot;invalid Solana address: {a!r}&quot;)
+    return a
+
+
+def norm_utxo_address(chain: str, a: str) -&gt; str:
+    a = (a or &quot;&quot;).strip()
+    cfg = UTXO[chain]
+    low = a.lower()
+    bech_prefix = cfg[&quot;prefixes&quot;][0]
+    if low.startswith(bech_prefix):
+        if not all(c in &quot;qpzry9x8gf2tvdw0s3jn54khce6mua7l&quot; for c in low[len(bech_prefix):]):
+            raise UsageError(f&quot;invalid {chain} bech32 address: {a!r}&quot;)
+        return low
+    if a.startswith(cfg[&quot;prefixes&quot;][1:]) and 26 &lt;= len(a) &lt;= 35 and all(c in B58 for c in a):
+        return a
+    raise UsageError(f&quot;invalid {chain} address: {a!r}&quot;)
+
+
+def norm_txid(kind: str, tx: str) -&gt; str:
+    t = (tx or &quot;&quot;).strip()
+    if kind in (&quot;evm-token&quot;, &quot;evm-native&quot;):
+        t = t.lower()
+        if not (t.startswith(&quot;0x&quot;) and len(t) == 66 and all(c in &quot;0123456789abcdef&quot; for c in t[2:])):
+            raise UsageError(f&quot;invalid EVM tx hash: {tx!r}&quot;)
+        return t
+    if kind in (&quot;tron-trc20&quot;, &quot;utxo&quot;):
+        t = t.lower()
+        t = t[2:] if t.startswith(&quot;0x&quot;) else t
+        if len(t) != 64 or not all(c in &quot;0123456789abcdef&quot; for c in t):
+            raise UsageError(f&quot;invalid tx id: {tx!r}&quot;)
+        return t
+    if kind == &quot;solana-spl&quot;:
+        try:
+            if len(b58decode(t)) != 64:
+                raise ValueError
+        except ValueError:
+            raise UsageError(f&quot;invalid Solana signature: {tx!r}&quot;)
+        return t
+    raise UsageError(f&quot;unknown adapter {kind}&quot;)
+
+
+# --------------------------------------------------------------------------- policy
+def settle(received: int, expected: int, decimals: int, exact: bool) -&gt; dict:
+    &quot;&quot;&quot;Common amount policy: underpay fails; overpay passes with a warning unless --exact.&quot;&quot;&quot;
+    if received &lt;= 0:
+        raise VerificationError(&quot;no transfer to the recipient found in this transaction&quot;)
+    if received &lt; expected:
+        raise VerificationError(
+            f&quot;underpaid: received {fmt_units(received, decimals)}, &quot;
+            f&quot;expected {fmt_units(expected, decimals)}&quot;)
+    out = {&quot;received&quot;: fmt_units(received, decimals), &quot;received_units&quot;: received}
+    if received &gt; expected:
+        msg = f&quot;overpaid by {fmt_units(received - expected, decimals)} — decide refund manually&quot;
+        if exact:
+            raise VerificationError(msg)
+        out[&quot;warnings&quot;] = [msg]
+    return out
+
+
+def need_conf(confs: int, minimum: int) -&gt; None:
+    if confs &lt; minimum:
+        raise VerificationError(f&quot;only {confs} confirmation(s); need &gt;= {minimum}&quot;)
+
+
+# --------------------------------------------------------------------------- adapter: EVM
+def check_evm_token(receipt: dict | None, *, token: str, recipient: str, expected: int,
+                    decimals: int, chain_id_seen: int, chain_id_expected: int,
+                    head_block: int | None, min_conf: int = 1, exact: bool = False) -&gt; dict:
+    if chain_id_seen != chain_id_expected:
+        raise VerificationError(f&quot;wrong chain: node reports {chain_id_seen}, expected {chain_id_expected}&quot;)
+    if not receipt:
+        raise VerificationError(&quot;transaction not found or not yet mined&quot;)
+    if str(receipt.get(&quot;status&quot;, &quot;&quot;)).lower() not in (&quot;0x1&quot;, &quot;1&quot;):
+        raise VerificationError(f&quot;transaction reverted (status {receipt.get(&#x27;status&#x27;)!r})&quot;)
+    token, recipient = token.lower(), recipient.lower()
+    total, malformed = 0, 0
+    for log in receipt.get(&quot;logs&quot;) or []:
+        try:
+            if not isinstance(log, dict) or log.get(&quot;removed&quot;):
+                continue
+            if str(log.get(&quot;address&quot;, &quot;&quot;)).lower() != token:
+                continue
+            topics = log.get(&quot;topics&quot;) or []
+            if len(topics) &lt; 3 or str(topics[0]).lower() != TRANSFER_TOPIC:
+                continue
+            to = &quot;0x&quot; + str(topics[2])[-40:].lower()
+            if len(str(topics[2])) != 66:
+                raise ValueError(&quot;bad topic length&quot;)
+            if to != recipient:
+                continue
+            total += _hex_int(log.get(&quot;data&quot;), &quot;data&quot;)
+        except (ValueError, TypeError):
+            malformed += 1
+    out = settle(total, expected, decimals, exact)
+    confs = 0
+    if head_block is not None and receipt.get(&quot;blockNumber&quot;) is not None:
+        confs = head_block - _hex_int(receipt[&quot;blockNumber&quot;], &quot;blockNumber&quot;) + 1
+        need_conf(confs, min_conf)
+        out[&quot;confirmations&quot;] = confs
+    if malformed:
+        out.setdefault(&quot;warnings&quot;, []).append(f&quot;skipped {malformed} malformed log(s)&quot;)
+    return out
+
+
+def check_evm_native(tx: dict | None, receipt: dict | None, *, recipient: str, expected: int,
+                     chain_id_seen: int, chain_id_expected: int, head_block: int | None,
+                     min_conf: int = 1, exact: bool = False) -&gt; dict:
+    if chain_id_seen != chain_id_expected:
+        raise VerificationError(f&quot;wrong chain: node reports {chain_id_seen}, expected {chain_id_expected}&quot;)
+    if not tx or not receipt:
+        raise VerificationError(&quot;transaction not found or not yet mined&quot;)
+    if str(receipt.get(&quot;status&quot;, &quot;&quot;)).lower() not in (&quot;0x1&quot;, &quot;1&quot;):
+        raise VerificationError(&quot;transaction reverted&quot;)
+    if tx.get(&quot;chainId&quot;) is not None and _hex_int(tx[&quot;chainId&quot;]) != chain_id_expected:
+        raise VerificationError(&quot;transaction signed for a different chain id&quot;)
+    to = str(tx.get(&quot;to&quot;) or &quot;&quot;).lower()
+    if to != recipient.lower():
+        raise VerificationError(
+            &quot;direct ETH transfer to recipient not found (tx.to differs). Payments routed &quot;
+            &quot;through a contract/smart wallet need manual explorer review.&quot;)
+    out = settle(_hex_int(tx.get(&quot;value&quot;, &quot;0x0&quot;)), expected, 18, exact)
+    if head_block is not None and receipt.get(&quot;blockNumber&quot;) is not None:
+        confs = head_block - _hex_int(receipt[&quot;blockNumber&quot;]) + 1
+        need_conf(confs, min_conf)
+        out[&quot;confirmations&quot;] = confs
+    return out
+
+
+# --------------------------------------------------------------------------- adapter: Solana
+def _sol_account_keys(tx: dict) -&gt; list[str]:
+    msg = (tx.get(&quot;transaction&quot;) or {}).get(&quot;message&quot;) or {}
+    keys = [k[&quot;pubkey&quot;] if isinstance(k, dict) else k for k in msg.get(&quot;accountKeys&quot;) or []]
+    loaded = (tx.get(&quot;meta&quot;) or {}).get(&quot;loadedAddresses&quot;) or {}
+    return keys + list(loaded.get(&quot;writable&quot;) or []) + list(loaded.get(&quot;readonly&quot;) or [])
+
+
+def check_solana_spl(tx: dict | None, *, mint: str, recipient: str, expected: int,
+                     decimals: int, exact: bool = False) -&gt; dict:
+    &quot;&quot;&quot;`tx` = getTransaction(jsonParsed, commitment=finalized). `recipient` may be the
+    wallet (token-account owner) or the token account (ATA) itself.&quot;&quot;&quot;
+    if not tx:
+        raise VerificationError(&quot;transaction not found or not yet finalized&quot;)
+    meta = tx.get(&quot;meta&quot;)
+    if not isinstance(meta, dict):
+        raise VerificationError(&quot;malformed transaction: no meta&quot;)
+    if meta.get(&quot;err&quot;) is not None:
+        raise VerificationError(f&quot;transaction failed on-chain: {meta.get(&#x27;err&#x27;)!r}&quot;)
+    keys = _sol_account_keys(tx)
+
+    def index(bals: Any) -&gt; dict[int, tuple[str, str, int]]:
+        out = {}
+        for b in bals or []:
+            try:
+                out[int(b[&quot;accountIndex&quot;])] = (b.get(&quot;mint&quot;, &quot;&quot;), b.get(&quot;owner&quot;, &quot;&quot;),
+                                               int(b[&quot;uiTokenAmount&quot;][&quot;amount&quot;]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out
+
+    pre, post = index(meta.get(&quot;preTokenBalances&quot;)), index(meta.get(&quot;postTokenBalances&quot;))
+    delta = 0
+    for idx in set(pre) | set(post):
+        m, owner, _ = post.get(idx) or pre.get(idx)
+        if m != mint:
+            continue
+        acct = keys[idx] if idx &lt; len(keys) else &quot;&quot;
+        if recipient not in (owner, acct):
+            continue
+        delta += (post.get(idx, (m, owner, 0))[2]) - (pre.get(idx, (m, owner, 0))[2])
+    return settle(delta, expected, decimals, exact)
+
+
+# --------------------------------------------------------------------------- adapter: Tron
+def check_tron_trc20(info: dict | None, *, contract_hex: str, recipient_hex: str,
+                     expected: int, decimals: int, exact: bool = False) -&gt; dict:
+    &quot;&quot;&quot;`info` = walletsolidity/gettransactioninfobyid (only returns once irreversible).&quot;&quot;&quot;
+    if not info:
+        raise VerificationError(&quot;transaction not found or not yet solidified (irreversible)&quot;)
+    if info.get(&quot;result&quot;) == &quot;FAILED&quot;:
+        raise VerificationError(f&quot;transaction failed: {info.get(&#x27;resMessage&#x27;, &#x27;&#x27;)}&quot;)
+    rcpt = (info.get(&quot;receipt&quot;) or {}).get(&quot;result&quot;)
+    if rcpt != &quot;SUCCESS&quot;:
+        raise VerificationError(f&quot;contract execution not successful: {rcpt!r}&quot;)
+    contract_hex, recipient_hex = contract_hex.lower(), recipient_hex.lower()
+    total, malformed = 0, 0
+    for log in info.get(&quot;log&quot;) or []:
+        try:
+            addr = str(log.get(&quot;address&quot;, &quot;&quot;)).lower()
+            addr = addr[2:] if addr.startswith(&quot;41&quot;) and len(addr) == 42 else addr
+            if addr != contract_hex:
+                continue
+            topics = [str(t).lower().removeprefix(&quot;0x&quot;) for t in log.get(&quot;topics&quot;) or []]
+            if len(topics) &lt; 3 or topics[0] != TRANSFER_TOPIC[2:]:
+                continue
+            if len(topics[2]) != 64:
+                raise ValueError(&quot;bad topic&quot;)
+            if topics[2][-40:] != recipient_hex:
+                continue
+            total += _hex_int(log.get(&quot;data&quot;) or &quot;&quot;, &quot;data&quot;)
+        except (ValueError, TypeError, AttributeError):
+            malformed += 1
+    out = settle(total, expected, decimals, exact)
+    out[&quot;block&quot;] = info.get(&quot;blockNumber&quot;)
+    if malformed:
+        out.setdefault(&quot;warnings&quot;, []).append(f&quot;skipped {malformed} malformed log(s)&quot;)
+    return out
+
+
+# --------------------------------------------------------------------------- adapter: UTXO
+def normalize_blockchair(resp: dict, txid: str) -&gt; tuple[dict | None, int | None]:
+    &quot;&quot;&quot;Blockchair dashboard -&gt; (esplora-shaped tx, tip height).&quot;&quot;&quot;
+    data = (resp or {}).get(&quot;data&quot;) or {}
+    entry = data.get(txid)
+    if not entry:
+        return None, None
+    tx = entry.get(&quot;transaction&quot;) or {}
+    block = tx.get(&quot;block_id&quot;, -1)
+    vout = [{&quot;scriptpubkey_address&quot;: o.get(&quot;recipient&quot;), &quot;value&quot;: int(o.get(&quot;value&quot;, 0))}
+            for o in entry.get(&quot;outputs&quot;) or []]
+    tip = ((resp.get(&quot;context&quot;) or {}).get(&quot;state&quot;))
+    status = {&quot;confirmed&quot;: isinstance(block, int) and block &gt; 0,
+              &quot;block_height&quot;: block if isinstance(block, int) and block &gt; 0 else None}
+    return {&quot;txid&quot;: txid, &quot;vout&quot;: vout, &quot;status&quot;: status}, tip
+
+
+def check_utxo(tx: dict | None, tip_height: int | None, *, address: str, expected: int,
+               decimals: int, min_conf: int, exact: bool = False) -&gt; dict:
+    if not tx:
+        raise VerificationError(&quot;transaction not found&quot;)
+    total = 0
+    for o in tx.get(&quot;vout&quot;) or []:
+        a = o.get(&quot;scriptpubkey_address&quot;) or &quot;&quot;
+        a = a.lower() if a.lower().startswith((&quot;bc1&quot;, &quot;ltc1&quot;)) else a
+        if a == address:
+            try:
+                total += int(o.get(&quot;value&quot;, 0))
+            except (TypeError, ValueError):
+                continue
+    out = settle(total, expected, decimals, exact)
+    st = tx.get(&quot;status&quot;) or {}
+    if not st.get(&quot;confirmed&quot;) or st.get(&quot;block_height&quot;) is None or tip_height is None:
+        confs = 0
+    else:
+        confs = int(tip_height) - int(st[&quot;block_height&quot;]) + 1
+    need_conf(confs, min_conf)
+    out[&quot;confirmations&quot;] = confs
+    return out
+
+
+# --------------------------------------------------------------------------- network
+def http_json(url: str, payload: Any = None, timeout: float = 20.0) -&gt; Any:
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=&quot;POST&quot; if data else &quot;GET&quot;,
+                                 headers={&quot;User-Agent&quot;: UA, &quot;Accept&quot;: &quot;application/json&quot;,
+                                          &quot;Content-Type&quot;: &quot;application/json&quot;})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        body = r.read().decode()
+    return json.loads(body) if body.strip().startswith((&quot;{&quot;, &quot;[&quot;)) else body.strip()
+
+
+def failover(urls: Iterable[str], fn: Callable[[str], Any]) -&gt; Any:
+    errs = []
+    for u in urls:
+        try:
+            return fn(u)
+        except VerificationError:
+            raise
+        except Exception as e:  # network / decode / rpc error -&gt; next endpoint
+            errs.append(f&quot;{u.split(&#x27;/&#x27;)[2]}: {type(e).__name__}: {str(e)[:80]}&quot;)
+    raise NetworkError(&quot;all endpoints failed — &quot; + &quot; | &quot;.join(errs))
+
+
+def rpc(url: str, method: str, params: list) -&gt; Any:
+    r = http_json(url, {&quot;jsonrpc&quot;: &quot;2.0&quot;, &quot;id&quot;: 1, &quot;method&quot;: method, &quot;params&quot;: params})
+    if not isinstance(r, dict):
+        raise ValueError(&quot;non-JSON RPC response&quot;)
+    if r.get(&quot;error&quot;):
+        raise ValueError(f&quot;rpc error {r[&#x27;error&#x27;]}&quot;)
+    return r.get(&quot;result&quot;)
+
+
+def fetch_evm(cfg: dict, txid: str, native: bool, rpcs: list[str]) -&gt; tuple:
+    def go(u: str):
+        cid = _hex_int(rpc(u, &quot;eth_chainId&quot;, []))
+        rcpt = rpc(u, &quot;eth_getTransactionReceipt&quot;, [txid])
+        tx = rpc(u, &quot;eth_getTransactionByHash&quot;, [txid]) if native else None
+        head = _hex_int(rpc(u, &quot;eth_blockNumber&quot;, []))
+        return cid, rcpt, tx, head
+    return failover(rpcs, go)
+
+
+def fetch_solana(txid: str, rpcs: list[str]) -&gt; dict | None:
+    opts = {&quot;encoding&quot;: &quot;jsonParsed&quot;, &quot;maxSupportedTransactionVersion&quot;: 0, &quot;commitment&quot;: &quot;finalized&quot;}
+    return failover(rpcs, lambda u: rpc(u, &quot;getTransaction&quot;, [txid, opts]))
+
+
+def fetch_tron(txid: str, apis: list[str]) -&gt; dict | None:
+    return failover(apis, lambda u: http_json(f&quot;{u}/walletsolidity/gettransactioninfobyid&quot;,
+                                              {&quot;value&quot;: txid}))
+
+
+def fetch_utxo(cfg: dict, txid: str, extra: list[str]) -&gt; tuple:
+    def esplora(base: str):
+        tx = http_json(f&quot;{base}/tx/{txid}&quot;)
+        tip = int(http_json(f&quot;{base}/blocks/tip/height&quot;))
+        return tx, tip
+    try:
+        return failover(extra + cfg[&quot;esplora&quot;], esplora)
+    except NetworkError as first:
+        try:
+            return normalize_blockchair(http_json(f&quot;{cfg[&#x27;blockchair&#x27;]}/dashboards/transaction/{txid}&quot;), txid)
+        except Exception as e:
+            raise NetworkError(f&quot;{first} | blockchair: {e}&quot;)
+
+
+# --------------------------------------------------------------------------- orchestration
+def verify(chain: str, asset: str, txid: str, recipient: str, expected: Any, *,
+           exact: bool = False, min_conf: int | None = None,
+           extra_rpcs: list[str] | None = None) -&gt; dict:
+    chain, asset = chain.lower().strip(), asset.lower().strip()
+    extra = list(extra_rpcs or [])
+    base = {&quot;chain&quot;: chain, &quot;asset&quot;: asset}
+
+    if chain in EVM:
+        cfg = EVM[chain]
+        native = asset == cfg[&quot;native&quot;]
+        if not native and asset not in cfg[&quot;tokens&quot;]:
+            raise UsageError(f&quot;{asset} on {chain} is not an accepted rail&quot;)
+        kind = &quot;evm-native&quot; if native else &quot;evm-token&quot;
+        txid = norm_txid(kind, txid)
+        rcp = norm_evm_address(recipient)
+        decimals = 18 if native else cfg[&quot;tokens&quot;][asset][1]
+        exp = parse_amount(expected, decimals)
+        cid, rcpt, tx, head = fetch_evm(cfg, txid, native, extra + cfg[&quot;rpcs&quot;])
+        mc = 1 if min_conf is None else min_conf
+        if native:
+            res = check_evm_native(tx, rcpt, recipient=rcp, expected=exp, chain_id_seen=cid,
+                                   chain_id_expected=cfg[&quot;chain_id&quot;], head_block=head,
+                                   min_conf=mc, exact=exact)
+        else:
+            res = check_evm_token(rcpt, token=cfg[&quot;tokens&quot;][asset][0], recipient=rcp,
+                                  expected=exp, decimals=decimals, chain_id_seen=cid,
+                                  chain_id_expected=cfg[&quot;chain_id&quot;], head_block=head,
+                                  min_conf=mc, exact=exact)
+        base.update(chain_id=cfg[&quot;chain_id&quot;],
+                    contract=None if native else cfg[&quot;tokens&quot;][asset][0])
+        explorer = cfg[&quot;explorer&quot;] + txid
+
+    elif chain == &quot;solana&quot;:
+        if asset not in SOLANA[&quot;tokens&quot;]:
+            raise UsageError(f&quot;{asset} on solana is not an accepted rail&quot;)
+        mint, decimals = SOLANA[&quot;tokens&quot;][asset]
+        txid = norm_txid(&quot;solana-spl&quot;, txid)
+        rcp = norm_solana_address(recipient)
+        exp = parse_amount(expected, decimals)
+        res = check_solana_spl(fetch_solana(txid, extra + SOLANA[&quot;rpcs&quot;]), mint=mint,
+                               recipient=rcp, expected=exp, decimals=decimals, exact=exact)
+        res[&quot;confirmations&quot;] = &quot;finalized&quot;
+        base.update(mint=mint)
+        explorer = SOLANA[&quot;explorer&quot;] + txid
+
+    elif chain == &quot;tron&quot;:
+        if asset not in TRON[&quot;tokens&quot;]:
+            raise UsageError(f&quot;{asset} on tron is not an accepted rail&quot;)
+        contract, decimals = TRON[&quot;tokens&quot;][asset]
+        txid = norm_txid(&quot;tron-trc20&quot;, txid)
+        rcp_hex = tron_to_hex(recipient)
+        rcp = recipient.strip()
+        exp = parse_amount(expected, decimals)
+        res = check_tron_trc20(fetch_tron(txid, extra + TRON[&quot;apis&quot;]),
+                               contract_hex=tron_to_hex(contract), recipient_hex=rcp_hex,
+                               expected=exp, decimals=decimals, exact=exact)
+        res[&quot;confirmations&quot;] = &quot;solidified&quot;
+        base.update(contract=contract)
+        explorer = TRON[&quot;explorer&quot;] + txid
+
+    elif chain in UTXO:
+        cfg = UTXO[chain]
+        if asset != cfg[&quot;asset&quot;]:
+            raise UsageError(f&quot;{asset} on {chain} is not an accepted rail&quot;)
+        decimals = cfg[&quot;decimals&quot;]
+        txid = norm_txid(&quot;utxo&quot;, txid)
+        rcp = norm_utxo_address(chain, recipient)
+        exp = parse_amount(expected, decimals)
+        tx, tip = fetch_utxo(cfg, txid, extra)
+        res = check_utxo(tx, tip, address=rcp, expected=exp, decimals=decimals,
+                         min_conf=cfg[&quot;min_conf&quot;] if min_conf is None else min_conf,
+                         exact=exact)
+        explorer = cfg[&quot;explorer&quot;] + txid
+    else:
+        raise UsageError(f&quot;unsupported chain {chain!r} (see --list)&quot;)
+
+    out = {&quot;ok&quot;: True, **base, &quot;tx&quot;: txid, &quot;recipient&quot;: rcp,
+           &quot;expected&quot;: fmt_units(exp, decimals), **res, &quot;explorer&quot;: explorer}
+    high = asset == &quot;btc&quot; or (asset in STABLES and Decimal(out[&quot;expected&quot;]) &gt;= HIGH_VALUE_STABLE)
+    if high:
+        out.setdefault(&quot;warnings&quot;, []).append(
+            &quot;high-value: confirm independently on the explorer link before delivering&quot;)
+    return out
+
+
+# --------------------------------------------------------------------------- CLI
+def main(argv: list[str]) -&gt; int:
+    args = argv[1:]
+    if &quot;--selftest&quot; in args:
+        import unittest
+        from pathlib import Path
+        here = Path(__file__).resolve().parent
+        if not (here / &quot;test_verify_payment.py&quot;).exists():
+            print(&quot;selftest: test_verify_payment.py must sit next to verify_payment.py&quot;, file=sys.stderr)
+            return 2
+        sys.path.insert(0, str(here))
+        suite = unittest.defaultTestLoader.loadTestsFromName(&quot;test_verify_payment&quot;)
+        return 0 if unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful() else 1
+    if &quot;--list&quot; in args:
+        for row in supported_pairs():
+            print(&quot;  &quot;.join(f&quot;{c:&lt;12}&quot; for c in row))
+        return 0
+    exact, min_conf, rpcs, pos = False, None, [], []
+    it = iter(args)
+    try:
+        for a in it:
+            if a == &quot;--exact&quot;:
+                exact = True
+            elif a == &quot;--min-conf&quot;:
+                min_conf = int(next(it))
+            elif a == &quot;--rpc&quot;:
+                rpcs.append(next(it))
+            elif a.startswith(&quot;--&quot;):
+                raise UsageError(f&quot;unknown option {a}&quot;)
+            else:
+                pos.append(a)
+        if len(pos) != 5:
+            raise UsageError(&quot;expected 5 positional args&quot;)
+        out = verify(*pos, exact=exact, min_conf=min_conf, extra_rpcs=rpcs)
+    except (UsageError, StopIteration, ValueError) as e:
+        print(json.dumps({&quot;ok&quot;: False, &quot;error&quot;: f&quot;usage: {e}&quot;}, indent=2))
+        print(__doc__.split(&quot;Adapters&quot;)[0], file=sys.stderr)
+        return 2
+    except NetworkError as e:
+        print(json.dumps({&quot;ok&quot;: False, &quot;error&quot;: f&quot;network: {e}&quot;, &quot;verified&quot;: &quot;UNKNOWN&quot;}, indent=2))
+        return 2
+    except VerificationError as e:
+        print(json.dumps({&quot;ok&quot;: False, &quot;error&quot;: str(e)}, indent=2))
+        return 1
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == &quot;__main__&quot;:
+    sys.exit(main(sys.argv))
+</pre></html>
