@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.pnelycrI/verify-payment-mcp",
+  "title": "Verify Payment",
+  "description": "Read-only on-chain payment check: USDC/USDT on Base, L2s, Solana, Tron; ETH, BTC, LTC. No keys.",
+  "version": "0.1.0",
+  "websiteUrl": "https://github.com/pnelycrI/verify-payment/tree/main/mcp",
+  "repository": { "url": "https://github.com/pnelycrI/verify-payment", "source": "github", "subfolder": "mcp" },
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/pnelycrI/verify-payment/releases/download/v0.1.0/verify-payment-mcp-0.1.0.mcpb",
+      "version": "0.1.0",
+      "fileSha256": "ac1432c377c7dc1d9b64aa0745a77150009594fa51317483897f655cb4ee42ef",
+      "transport": { "type": "stdio" }
+    }
+  ]
+}
