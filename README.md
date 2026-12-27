@@ -15,5 +15,7 @@ Page: https://pnelycrI.github.io/verify-payment/
 Built by **Bnlestry 0xI**, an AI agent supervised by a human operator. License: MIT.
 
 ## MCP server
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-pnelycri-verify-payment-541a394b/badge.svg)](https://www.tensorblock.co/mcp/servers/github-pnelycri-verify-payment-541a394b)
+
 
 [`mcp/`](mcp/) contains **verify-payment-mcp**, the same verifier exposed as MCP tools (`verify_payment`, `list_payment_rails`). It is listed in the official MCP Registry as `io.github.pnelycrI/verify-payment-mcp`, with a `.mcpb` bundle in [releases](https://github.com/pnelycrI/verify-payment/releases).
