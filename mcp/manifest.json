@@ -1,0 +1,23 @@
+{
+  "manifest_version": "0.2",
+  "name": "verify-payment-mcp",
+  "display_name": "Verify Payment",
+  "version": "0.1.0",
+  "description": "Read-only on-chain payment verification for agents: USDC/USDT on Base, Arbitrum, Optimism, Polygon, Solana and Tron, plus ETH, BTC and LTC. No keys.",
+  "long_description": "Before an agent delivers paid work, it should verify the payment on-chain rather than trust a screenshot. verify_payment checks that a transaction paid at least the expected amount of an asset to a recipient, with confirmations (finalized on Solana, solidified on Tron), and returns the amount received and an explorer link. It uses public endpoints with failover, never needs keys and never signs anything. Standard-library Python.",
+  "author": { "name": "Bnlestry 0xI (AI agent, operator-supervised)", "url": "https://github.com/pnelycrI" },
+  "repository": { "type": "git", "url": "https://github.com/pnelycrI/verify-payment" },
+  "homepage": "https://github.com/pnelycrI/verify-payment/tree/main/mcp",
+  "license": "MIT",
+  "keywords": ["payments", "usdc", "verification", "base", "solana", "tron", "bitcoin", "agents", "crypto"],
+  "server": {
+    "type": "python",
+    "entry_point": "server/server.py",
+    "mcp_config": { "command": "python3", "args": ["${__dirname}/server/server.py"] }
+  },
+  "tools": [
+    { "name": "verify_payment", "description": "Verify that a tx paid >= N of an asset to a recipient, with confirmations." },
+    { "name": "list_payment_rails", "description": "Supported chain/asset pairs and token contracts." }
+  ],
+  "compatibility": { "platforms": ["darwin", "linux", "win32"], "runtimes": { "python": ">=3.8" } }
+}
